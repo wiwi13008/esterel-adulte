@@ -409,27 +409,78 @@ function aimPointAlongLine(carry) {
 
 // Point de visée sûr : on part de la ligne du trou, mais si l'atterrissage
 // tombe dans l'eau ou hors limites, on décale la visée jusqu'à un endroit jouable.
+function simulateShot(ang, p = 1) {
+  // même physique que hit(), mais sans dispersion aléatoire : sert à choisir
+  // une visée qui laisse toujours une balle jouable.
+  const club = clubs()[S.clubIdx];
+  const lie0 = S.ballLie;
+  const w = windInHole();
+  let carry = clubCarry(club, lie0) * Math.min(p, 1);
+  const drift = S.wind.kmh * carry / 100 * 0.5;
+  let land = step(step(S.ball, ang, carry), w.ang, drift);
+  const dz = elevAt(land.x, land.y) - elevAt(S.ball.x, S.ball.y);
+  carry = Math.max(5, carry - dz * 0.9);
+  const cap = club.d * LIE_POWER[lie0];
+  carry = Math.min(carry, cap);
+  land = step(step(S.ball, ang, carry), w.ang, drift);
+  let L = lieAt(land.x, land.y);
+  let end = { ...land };
+  if (L !== LIE.WATER && L !== LIE.OUT) {
+    let roll = carry * LIE_ROLL[L];
+    const z = slopeAt(land.x, land.y);
+    roll *= 1 + Math.max(-0.6, Math.min(0.8, -(z.gx * Math.sin(ang) - z.gy * Math.cos(ang)) * 8));
+    roll = Math.min(roll, Math.max(0, cap - carry));
+    const n = Math.ceil(roll / 0.5);
+    for (let i = 0; i < n; i++) {
+      const nx = step(end, ang, roll / n), l2 = lieAt(nx.x, nx.y);
+      if (l2 === LIE.WATER || l2 === LIE.OUT) { L = l2; break; }
+      if (l2 === LIE.TREES) break; // la balle s'arrête au bord des arbres
+      end = nx;
+      if (l2 === LIE.BUNKER) { L = l2; break; }
+      if (dist(end, pin()) < HOLE_RADIUS) { L = LIE.GREEN; break; }
+    }
+    if (L !== LIE.WATER && L !== LIE.OUT) L = lieAt(end.x, end.y);
+  }
+  // la balle ne finit jamais plus loin que la distance nominale du club
+  if (dist(S.ball, end) > cap) {
+    end = step(S.ball, angleTo(S.ball, end), cap);
+    L = lieAt(end.x, end.y);
+  }
+  return { end, lie: L, dist: dist(S.ball, end) };
+}
+
 function safeAimPoint(carry) {
   const base = aimPointAlongLine(carry);
   const baseAng = angleTo(S.ball, base);
-  const safe = (ang, d) => {
-    const p = step(S.ball, ang, d);
-    const l = lieAt(p.x, p.y);
-    return l !== LIE.WATER && l !== LIE.OUT;
+  const total = clubs()[S.clubIdx].d * LIE_POWER[S.ballLie];
+  const bad = (l) => l === LIE.WATER || l === LIE.OUT || l === LIE.TREES;
+  const value = (l) => {
+    if (bad(l)) return -100;
+    if (l === LIE.FAIRWAY || l === LIE.GREEN || l === LIE.TEE) return 8;
+    if (l === LIE.ROUGH) return 4;
+    if (l === LIE.BUNKER) return -12; // jouable, mais on préfère l'éviter
+    return 2;
   };
-  const ok = (ang) => {
-    if (!safe(ang, carry)) return false;
-    if (dist(S.ball, pin()) <= carry * 1.05) return true;
-    return safe(ang, carry * 1.10);
-  };
-  if (ok(baseAng)) return base;
-  for (let deg = 3; deg <= 48; deg += 3) {
-    for (const sign of [1, -1]) {
+  let best = null;
+  // on teste la ligne de jeu et les visées de plus en plus décalées, en
+  // tenant compte de la dispersion du départ (±1,2°) et d'une frappe un peu
+  // moins forte (96 %) : ainsi le premier coup reste toujours jouable.
+  for (let deg = 0; deg <= 40; deg += 1) {
+    for (const sign of (deg === 0 ? [1] : [1, -1])) {
       const ang = baseAng + sign * deg * Math.PI / 180;
-      if (ok(ang)) return step(S.ball, ang, carry);
+      let score = -Math.abs(deg) * 0.35;
+      for (const dAng of [-1.5, 0, 1.5]) {
+        for (const p of [0.95, 0.98, 1, 1.04]) {
+          score += value(simulateShot(ang + dAng * Math.PI / 180, p).lie);
+        }
+      }
+      const mid = simulateShot(ang, 1);
+      score -= Math.max(0, mid.dist - total * 1.02) * 4;
+      if (mid.lie === LIE.FAIRWAY || mid.lie === LIE.GREEN) score += 6;
+      if (!best || score > best.score) best = { score, ang };
     }
   }
-  return base;
+  return best ? step(S.ball, best.ang, carry) : base;
 }
 
 function suggestClub() {
@@ -523,7 +574,12 @@ function hit(p) {
 
   const club = clubs()[S.clubIdx];
   // précision : plus on force (au-delà de 95 %), plus on disperse
-  const sdAng = (2.2 + (p > 0.95 ? 3 : 0) + (S.ballLie === LIE.ROUGH || S.ballLie === LIE.HIGH ? 1.5 : 0)) * Math.PI / 180;
+  const teeShot = S.ballLie === LIE.TEE;
+  const sdAng = (
+    (teeShot ? (TU ? 0.7 : 1.0) : 2.2)
+    + (p > 0.95 ? (teeShot ? 0.8 : 3) : 0)
+    + (S.ballLie === LIE.ROUGH || S.ballLie === LIE.HIGH ? 1.5 : 0)
+  ) * Math.PI / 180;
   const ang = S.aim + gauss() * sdAng;
   let carry = clubCarry(club, S.ballLie) * Math.min(p, 1) * (1 + gauss() * 0.04);
   // vent : la balle dérive pendant le vol
@@ -533,6 +589,10 @@ function hit(p) {
   // relief : en montée la balle retombe plus tôt, en descente plus loin
   const dz = elevAt(land.x, land.y) - elevAt(S.ball.x, S.ball.y);
   carry = Math.max(5, carry - dz * 0.9);
+  // plafond : un club ne dépasse jamais sa distance nominale (drive 140 m
+  // pour les boules rouges, 180 m pour les jaunes)
+  const cap = club.d * LIE_POWER[S.ballLie];
+  carry = Math.min(carry, cap);
   land = step(step(S.ball, ang, carry), w.ang, drift);
 
   const from = { ...S.ball };
@@ -543,23 +603,68 @@ function hit(p) {
 }
 
 function afterLanding(land, shotAng, carry) {
-  const L = lieAt(land.x, land.y);
+  const from = S.prevBall || S.ball;
+  const firstTee = S.ballLie === LIE.TEE && S.strokes === 1;
+  const badLie = (l) => l === LIE.WATER || l === LIE.OUT || l === LIE.TREES;
+  // Le premier coup au départ doit toujours laisser une balle jouable :
+  // si la dispersion aléatoire l'envoie dans les arbres, l'eau ou hors
+  // limites, on le ramène au dernier point jouable de sa trajectoire.
+  const pullBack = (pt) => {
+    const a = angleTo(from, pt), total = dist(from, pt);
+    for (let m = total; m >= 0; m -= 0.5) {
+      const q = step(from, a, m);
+      if (!badLie(lieAt(q.x, q.y))) return q;
+    }
+    return from;
+  };
+  // On cherche d'abord le point jouable le plus proche (la balle ricoche
+  // dans les arbres et retombe à côté), sinon on recule sur la trajectoire.
+  const rescue = (pt) => {
+    if (!badLie(lieAt(pt.x, pt.y))) return pt;
+    for (let r = 1; r <= 14; r += 1) {
+      let best = null;
+      for (let k = 0; k < 24; k++) {
+        const q = step(pt, k * Math.PI / 12, r);
+        const l = lieAt(q.x, q.y);
+        if (badLie(l)) continue;
+        const score = r + (l === LIE.FAIRWAY || l === LIE.GREEN ? 0 : 2);
+        if (!best || score < best.score) best = { q, score };
+      }
+      if (best) return best.q;
+    }
+    return pullBack(pt);
+  };
+  let L = lieAt(land.x, land.y);
+  if (firstTee && badLie(L)) { land = rescue(land); L = lieAt(land.x, land.y); }
   if (L === LIE.WATER) return penalty('Dans l\'eau ! +1 pénalité');
   if (L === LIE.OUT) return penalty('Hors limites ! +1 pénalité');
   // roulé
   let roll = carry * LIE_ROLL[L];
   const z = slopeAt(land.x, land.y); // en descente ça roule plus
   roll *= 1 + Math.max(-0.6, Math.min(0.8, -(z.gx * Math.sin(shotAng) - z.gy * Math.cos(shotAng)) * 8));
+  // le vol + le roulé restent dans la limite du club
+  const cap = clubs()[S.clubIdx].d * LIE_POWER[S.ballLie];
+  roll = Math.min(roll, Math.max(0, cap - carry));
   let end = { ...land };
   const n = Math.ceil(roll / 0.5);
   for (let i = 0; i < n; i++) {
     const nx = step(end, shotAng, roll / n), l2 = lieAt(nx.x, nx.y);
-    if (l2 === LIE.WATER) return penalty('Dans l\'eau ! +1 pénalité');
-    if (l2 === LIE.OUT) return penalty('Hors limites ! +1 pénalité');
+    if (l2 === LIE.WATER || l2 === LIE.OUT) {
+      if (firstTee) break; // le premier coup reste jouable
+      return penalty(l2 === LIE.WATER ? 'Dans l\'eau ! +1 pénalité' : 'Hors limites ! +1 pénalité');
+    }
+    if (l2 === LIE.TREES) break; // la balle s'arrête au bord des arbres
     end = nx;
-    if (l2 === LIE.TREES || l2 === LIE.BUNKER) break;
+    if (l2 === LIE.BUNKER) break;
     if (dist(end, pin()) < HOLE_RADIUS) break;
   }
+  // plafond absolu : la balle ne finit jamais plus loin que la distance
+  // nominale du club (drive 140 m pour les rouges, 180 m pour les jaunes)
+  const maxD = clubs()[S.clubIdx].d * LIE_POWER[S.ballLie];
+  if (dist(from, end) > maxD) {
+    end = step(from, angleTo(from, end), maxD);
+  }
+  if (firstTee && badLie(lieAt(end.x, end.y))) end = rescue(end);
   S.phase = 'rolling';
   S.anim = { type: 'roll', t0: performance.now(), dur: 350 + roll * 25, from: { ...land }, to: end };
 }
