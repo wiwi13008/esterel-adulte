@@ -1048,15 +1048,15 @@ if (G.showTeeChoice && teeBox) {
   const saved = (() => { try { return localStorage.getItem(TEE_STORE); } catch (e) { return null; } })();
   if (saved === 'red' || saved === 'yellow') S.tee = saved;
   const defs = [
-    { id: 'red', label: 'Boules rouges', sub: G.teeRed || 'Femme · drive 140 m' },
-    { id: 'yellow', label: 'Boules jaunes', sub: G.teeYellow || 'Homme · drive 180 m' },
+    { id: 'red', label: 'Boules rouges', sub: G.teeRed || '' },
+    { id: 'yellow', label: 'Boules jaunes', sub: G.teeYellow || '' },
   ];
   defs.forEach((d) => {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'teeBtn';
     b.dataset.tee = d.id;
-    b.innerHTML = `<span class="ball ${d.id}"></span><span><b>${d.label}</b><small>${d.sub}</small></span>`;
+    b.innerHTML = `<span class="ball ${d.id}"></span><span><b>${d.label}</b>${d.sub ? `<small>${d.sub}</small>` : ''}</span>`;
     b.addEventListener('click', () => {
       S.tee = d.id;
       try { localStorage.setItem(TEE_STORE, d.id); } catch (e) {}
